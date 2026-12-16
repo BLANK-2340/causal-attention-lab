@@ -7,6 +7,7 @@ resume training. Format v1 deliberately accepts only the bounded public model.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -88,8 +89,23 @@ def load(path):
 def write_new(path, value):
     # Validate serialization BEFORE opening a destination; never overwrite.
     encoded = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    with open(path, "x", encoding="utf-8") as stream:
-        stream.write(encoded)
+    destination = Path(path)
+    temporary = Path(str(destination) + ".tmp")
+    if os.path.lexists(destination):
+        raise FileExistsError("destination already exists: " + str(destination))
+    created = False
+    try:
+        with open(temporary, "x", encoding="utf-8") as stream:
+            created = True
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Same-directory hard link publishes completed bytes without replacing
+        # a destination created since preflight. No overwrite fallback.
+        os.link(temporary, destination)
+    finally:
+        if created:
+            temporary.unlink()
 
 
 def save(path, model):

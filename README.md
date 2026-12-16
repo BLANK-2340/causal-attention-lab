@@ -40,6 +40,17 @@ Observed generated output:
 
 Checkpoint destinations must not exist. The JSON loader checks size, duplicate keys, format, exact vocabulary, core-source hash, checksum, parameter names/shapes/types and finite bounded numbers. No pickle or executable deserialization is used. Checksums detect accidental corruption, not authenticity. Version 1 accepts only this bounded 16-dimensional model and its no-attention ablation. Adam state is not saved: these are inference checkpoints, not resumable training snapshots. A changed core source requires a new checkpoint.
 
+Checkpoint and evidence exports are written to an exclusively created `.tmp`
+sibling, flushed, file-synced and closed before a same-directory hard link
+publishes the completed bytes. Existing destinations (including dangling links)
+and foreign temporary files are never overwritten. A competing destination wins
+without replacement. Handled write/sync/publication failures clean up only the
+temporary file created by this call. The parent directory must already exist and
+the filesystem must support hard links; there is no unsafe overwrite fallback.
+This is for trusted directories, not hostile concurrent directory modification.
+File sync is not parent-directory crash durability; abrupt termination or cleanup
+failure may leave a temporary file. JSON bytes and checkpoint format are unchanged.
+
 ## Architecture
 
 `tiny_lm.py` contains the mathematical implementation and independent tests. `workbench.py` adds persistence, inference inspection and evidence regeneration; it does not replace the model.
@@ -82,6 +93,6 @@ The evidence binds the exact core source SHA-256. Checking recomputes all six fi
 
 ## Tests and attribution
 
-Eleven core test groups include all-parameter finite differences on both small-model variants, a scalar-loop forward oracle, causal-prefix invariance, stable extreme logits, first-step Adam algebra, leakage poisoning, independent metrics/count baselines and fixed-budget training. Four workbench groups cover trained checkpoint round trips for both variants, corruption/schema rejection, bounded parsing, overwrite protection and evidence comparison. CI reruns both suites, the study and the CLI demo.
+Eleven core test groups include all-parameter finite differences on both small-model variants, a scalar-loop forward oracle, causal-prefix invariance, stable extreme logits, first-step Adam algebra, leakage poisoning, independent metrics/count baselines and fixed-budget training. Seven workbench groups cover trained checkpoint round trips for both variants, corruption/schema rejection, bounded parsing, overwrite protection, evidence comparison, interrupted writes, sync/link failures and temporary/destination collisions. CI reruns both suites, the study and the CLI demo.
 
 Mathematical references: [Vaswani et al., Attention Is All You Need](https://arxiv.org/abs/1706.03762), sections 3.1–3.2; [Kingma and Ba, Adam](https://arxiv.org/abs/1412.6980). No third-party implementation, paper text, figures, corpus or assets are incorporated. NumPy is an external [BSD-licensed dependency](https://numpy.org/doc/stable/license.html), not vendored. Code and original generated corpus are MIT licensed; see [LICENSE](LICENSE).

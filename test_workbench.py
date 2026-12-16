@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import tiny_lm as lm
@@ -17,6 +18,30 @@ def resign(document):
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_interrupted_new_write_leaves_no_partial_destination(self):
+        real_open = open
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.json"
+
+            def partial_open(*args, **kwargs):
+                stream = real_open(*args, **kwargs)
+                wrapped = mock.MagicMock(wraps=stream)
+                wrapped.__enter__.return_value = wrapped
+                wrapped.__exit__.side_effect = lambda *exc: stream.close()
+
+                def partial_write(text):
+                    stream.write(text[:20])
+                    raise OSError("injected interrupted write")
+
+                wrapped.write.side_effect = partial_write
+                return wrapped
+
+            with mock.patch.object(wb, "open", side_effect=partial_open, create=True):
+                with self.assertRaisesRegex(OSError, "interrupted write"):
+                    wb.write_new(path, {"payload": "x" * 200})
+            self.assertFalse(path.exists(), "partial data was published at final path")
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
     def test_trained_round_trip_and_inference(self):
         for attention in (True, False):
             model, _ = lm.fit(seed=7, attention=attention)
@@ -40,6 +65,68 @@ class CheckpointTests(unittest.TestCase):
                     self.assertGreater(inspection["next_token_probability"]["red"], .9)
                 else:
                     self.assertIsNone(inspection["attention_weights"])
+
+    def test_new_write_canonical_bytes_collisions_and_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.json"
+            temporary = Path(str(path) + ".tmp")
+            document = {"payload": [1, "colour", -0.0]}
+            expected = (json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+            wb.write_new(str(path), document)
+            self.assertEqual(path.read_bytes(), expected)
+            self.assertFalse(temporary.exists())
+            with self.assertRaises(FileExistsError):
+                wb.write_new(path, document)
+            self.assertEqual(path.read_bytes(), expected)
+            path.unlink()
+            for target_exists in (False, True):
+                foreign = Path(directory) / "foreign"
+                if target_exists:
+                    foreign.write_bytes(b"preserve foreign bytes")
+                temporary.symlink_to(foreign)
+                with self.assertRaises(FileExistsError):
+                    wb.write_new(path, document)
+                self.assertTrue(temporary.is_symlink())
+                self.assertFalse(path.exists())
+                if target_exists:
+                    self.assertEqual(foreign.read_bytes(), b"preserve foreign bytes")
+                temporary.unlink()
+            for operation in ("fsync", "link"):
+                with mock.patch.object(wb.os, operation, side_effect=OSError("injected " + operation)):
+                    with self.assertRaisesRegex(OSError, "injected " + operation):
+                        wb.write_new(path, document)
+                self.assertFalse(path.exists())
+                self.assertFalse(temporary.exists())
+            with self.assertRaises(ValueError):
+                wb.write_new(path, {"x": float("nan")})
+            self.assertFalse(path.exists())
+            self.assertFalse(temporary.exists())
+            path.symlink_to(Path(directory) / "missing-target")
+            with self.assertRaises(FileExistsError):
+                wb.write_new(path, document)
+            self.assertTrue(path.is_symlink())
+            self.assertFalse(temporary.exists())
+
+    def test_new_write_publication_race_and_regular_temporary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.json"
+            temporary = Path(str(path) + ".tmp")
+            temporary.write_bytes(b"another writer")
+            with self.assertRaises(FileExistsError):
+                wb.write_new(path, {"x": 1})
+            self.assertEqual(temporary.read_bytes(), b"another writer")
+            temporary.unlink()
+            real_link = wb.os.link
+
+            def race(source, destination):
+                path.write_bytes(b"concurrent winner")
+                real_link(source, destination)
+
+            with mock.patch.object(wb.os, "link", side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    wb.write_new(path, {"x": 1})
+            self.assertEqual(path.read_bytes(), b"concurrent winner")
+            self.assertFalse(temporary.exists())
 
     def test_corruption_and_schema_rejection(self):
         valid = wb.pack(lm.Model())
